@@ -100,6 +100,14 @@ RSpec.describe YardMd::Bundle do
       end
     end
 
+    it "leaves no staging behind when no process can be started for a gem" do
+      allow(bundle).to receive(:fork).and_raise(Errno::EAGAIN)
+
+      expect { bundle.document }.to raise_error(Errno::EAGAIN)
+
+      expect(Dir.children(cache)).to be_empty
+    end
+
     it "documents the bundle from inside a Dir.chdir block" do
       Dir.chdir(Dir.tmpdir) do
         expect { expect(bundle.document).to be(true) }.to output("sample-0.1.0\n").to_stdout

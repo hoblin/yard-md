@@ -263,10 +263,17 @@ module YardMd
         puts name
         true
       ensure
-        report.close
-        FileUtils.rm_rf(staging)
-        slots.pop
+        release(slots, staging, report)
       end
+    rescue
+      release(slots, staging, report)
+      raise
+    end
+
+    def release(slots, staging, report)
+      report&.close
+      FileUtils.rm_rf(staging) if staging
+      slots.pop
     end
 
     def write(spec, name, staging, report)
