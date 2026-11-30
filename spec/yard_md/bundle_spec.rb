@@ -100,6 +100,12 @@ RSpec.describe YardMd::Bundle do
       end
     end
 
+    it "documents the bundle from inside a Dir.chdir block" do
+      Dir.chdir(Dir.tmpdir) do
+        expect { expect(bundle.document).to be(true) }.to output("sample-0.1.0\n").to_stdout
+      end
+    end
+
     it "removes what a killed run left half-written, and leaves a live run's alone, its own user's or another's" do
       dead = Process.spawn("true").tap { |pid| Process.wait(pid) }
       FileUtils.mkdir_p(File.join(cache, "#{described_class::SCRATCH}#{dead}-sample-0.1.0-20261127-#{dead}-abc/docs"))

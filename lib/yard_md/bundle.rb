@@ -94,8 +94,10 @@ module YardMd
       resolved = specs
       FileUtils.mkdir_p(@output)
       sweep
-      queue = Queue.new(resolved).close
-      Array.new(Etc.nprocessors) { Thread.new { work(queue) } }.flat_map(&:value).all?
+      slots = SizedQueue.new(Etc.nprocessors)
+      resolved.select { |spec| @force || !File.exist?(directory(spec)) }
+        .map { |spec| build(spec, slots) }
+        .map(&:value).all?
     end
 
     # Answers from the documentation {#document} wrote for the bundle's gems, at
@@ -239,50 +241,46 @@ module YardMd
       namespace.empty? ? name : "#{namespace}::#{name}"
     end
 
-    def work(queue)
-      Thread.current.report_on_exception = false
-      results = []
-      while (spec = queue.pop)
-        results << build(spec)
-      end
-      results
-    end
-
-    def build(spec)
+    def build(spec, slots)
+      slots.push(spec)
       target = directory(spec)
       name = File.basename(target)
-      return true if !@force && File.exist?(target)
-
       staging = Dir.mktmpdir(scratch(name), @output)
-      return false unless write(spec, name, staging)
+      # Not a pipe: every child forked meanwhile inherits its write end, so its
+      # EOF would wait for them all.
+      report = Tempfile.create("yard-md-report")
+      File.unlink(report.path)
+      report.sync = true
+      pid = write(spec, name, staging, report)
+      Thread.new do
+        Thread.current.report_on_exception = false
+        success = Process.wait2(pid).last.success?
+        report.rewind
+        $stderr.write(report.read)
+        next false unless success
 
-      publish(staging, target)
-      puts name
-      true
-    ensure
-      FileUtils.rm_rf(staging) if staging
+        publish(staging, target)
+        puts name
+        true
+      ensure
+        report.close
+        FileUtils.rm_rf(staging)
+        slots.pop
+      end
     end
 
-    def write(spec, name, staging)
+    def write(spec, name, staging, report)
       # YARD's registry, tag library and logger are process-wide, and a gem's
       # .yardopts changes them; a process per gem keeps one gem out of the next.
       log = StringIO.new
-      # Not a pipe: every child forked meanwhile inherits its write end, so its
-      # EOF would wait for them all.
-      Tempfile.create("yard-md-report") do |report|
-        report.sync = true
-        pid = fork do
-          $stderr = report
-          GemDocs.new(spec).write(staging, log)
-          warn "yard-md: #{name}:", *log.string.lines unless log.string.empty?
-          exit!(true)
-        rescue => error
-          warn "yard-md: #{name}: #{error.class}: #{error.message}", *log.string.lines
-          exit!(false)
-        end
-        success = Process.wait2(pid).last.success?
-        $stderr.write(File.read(report.path))
-        success
+      fork do
+        $stderr = report
+        GemDocs.new(spec).write(staging, log)
+        warn "yard-md: #{name}:", *log.string.lines unless log.string.empty?
+        exit!(true)
+      rescue => error
+        warn "yard-md: #{name}: #{error.class}: #{error.message}", *log.string.lines
+        exit!(false)
       end
     end
 
