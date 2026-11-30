@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "bundler"
+require "etc"
 require "fileutils"
 require "json"
 require "open3"

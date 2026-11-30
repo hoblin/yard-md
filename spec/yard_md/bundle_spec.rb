@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "timeout"
+
 RSpec.describe YardMd::Bundle do
   subject(:bundle) { described_class.new(cache) }
 
@@ -75,6 +77,40 @@ RSpec.describe YardMd::Bundle do
 
         expect(File.read(File.join(cache, "terse-1.0.0/Terse.md"))).not_to include("Parameters:")
         expect(widget_page).to include("Parameters:\n- `color` (`Symbol`) — the new color")
+      end
+    end
+
+    context "with more gems than one" do
+      let(:specs) { [sample, gem_spec("addon", "1.0.0", File.expand_path("../fixtures/addon", __dir__))] }
+      let!(:started) { Dir.mktmpdir }
+
+      after { FileUtils.rm_rf(started) }
+
+      it "documents them side by side, a process per processor" do
+        allow(Etc).to receive(:nprocessors).and_return(2)
+        allow(YardMd::GemDocs).to receive(:new).and_wrap_original do |new, spec|
+          FileUtils.touch(File.join(started, spec.name))
+          Timeout.timeout(5) { sleep 0.01 until Dir.children(started).size == 2 }
+          new.call(spec)
+        end
+
+        expect { expect(bundle.document).to be(true) }.to output.to_stdout
+
+        expect(Dir.children(cache)).to contain_exactly("sample-0.1.0", "addon-1.0.0")
+      end
+    end
+
+    it "leaves no staging behind when no process can be started for a gem" do
+      allow(bundle).to receive(:fork).and_raise(Errno::EAGAIN)
+
+      expect { bundle.document }.to raise_error(Errno::EAGAIN)
+
+      expect(Dir.children(cache)).to be_empty
+    end
+
+    it "documents the bundle from inside a Dir.chdir block" do
+      Dir.chdir(Dir.tmpdir) do
+        expect { expect(bundle.document).to be(true) }.to output("sample-0.1.0\n").to_stdout
       end
     end
 

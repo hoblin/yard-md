@@ -79,11 +79,13 @@ module YardMd
       @force = force
     end
 
-    # Documents each gem not documented yet, or every gem when forced, printing
-    # its <tt><gem>-<version></tt> to stdout. A gem that fails is reported on
-    # stderr and skipped; the rest go on. The code YARD could not process in a
-    # gem is reported on stderr under the gem's name, without YARD's stack
-    # traces; the gem still counts as documented.
+    # Documents each gem not documented yet, or every gem when forced, as many
+    # at once as the machine has processors, printing each one's
+    # <tt><gem>-<version></tt> to stdout as it is done. A gem that fails is
+    # reported on stderr and skipped; the rest go on. The code YARD could not
+    # process in a gem is reported on stderr under the gem's name, without
+    # YARD's stack traces; the gem still counts as documented. Each gem's
+    # report comes in one piece.
     #
     # @return [Boolean] whether every gem is documented
     # @raise [Error] when the bundle cannot be resolved, e.g. a gem in it is not
@@ -92,7 +94,10 @@ module YardMd
       resolved = specs
       FileUtils.mkdir_p(@output)
       sweep
-      resolved.map { |spec| build(spec) }.all?
+      slots = SizedQueue.new(Etc.nprocessors)
+      resolved.select { |spec| @force || !File.exist?(directory(spec)) }
+        .map { |spec| build(spec, slots) }
+        .map(&:value).all?
     end
 
     # Answers from the documentation {#document} wrote for the bundle's gems, at
@@ -236,26 +241,47 @@ module YardMd
       namespace.empty? ? name : "#{namespace}::#{name}"
     end
 
-    def build(spec)
+    def build(spec, slots)
+      slots.push(spec)
       target = directory(spec)
       name = File.basename(target)
-      return true if !@force && File.exist?(target)
-
       staging = Dir.mktmpdir(scratch(name), @output)
-      return false unless write(spec, name, staging)
+      # Not a pipe: every child forked meanwhile inherits its write end, so its
+      # EOF would wait for them all.
+      report = Tempfile.create("yard-md-report")
+      File.unlink(report.path)
+      report.sync = true
+      pid = write(spec, name, staging, report)
+      Thread.new do
+        Thread.current.report_on_exception = false
+        success = Process.wait2(pid).last.success?
+        report.rewind
+        $stderr.write(report.read)
+        next false unless success
 
-      publish(staging, target)
-      puts name
-      true
-    ensure
-      FileUtils.rm_rf(staging) if staging
+        publish(staging, target)
+        puts name
+        true
+      ensure
+        release(slots, staging, report)
+      end
+    rescue
+      release(slots, staging, report)
+      raise
     end
 
-    def write(spec, name, staging)
+    def release(slots, staging, report)
+      report&.close
+      FileUtils.rm_rf(staging) if staging
+      slots.pop
+    end
+
+    def write(spec, name, staging, report)
       # YARD's registry, tag library and logger are process-wide, and a gem's
       # .yardopts changes them; a process per gem keeps one gem out of the next.
       log = StringIO.new
-      pid = fork do
+      fork do
+        $stderr = report
         GemDocs.new(spec).write(staging, log)
         warn "yard-md: #{name}:", *log.string.lines unless log.string.empty?
         exit!(true)
@@ -263,7 +289,6 @@ module YardMd
         warn "yard-md: #{name}: #{error.class}: #{error.message}", *log.string.lines
         exit!(false)
       end
-      Process.wait2(pid).last.success?
     end
 
     def publish(staging, target)
