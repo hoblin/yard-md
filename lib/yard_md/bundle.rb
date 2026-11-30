@@ -79,11 +79,13 @@ module YardMd
       @force = force
     end
 
-    # Documents each gem not documented yet, or every gem when forced, printing
-    # its <tt><gem>-<version></tt> to stdout. A gem that fails is reported on
-    # stderr and skipped; the rest go on. The code YARD could not process in a
-    # gem is reported on stderr under the gem's name, without YARD's stack
-    # traces; the gem still counts as documented.
+    # Documents each gem not documented yet, or every gem when forced, as many
+    # at once as the machine has processors, printing each one's
+    # <tt><gem>-<version></tt> to stdout as it is done. A gem that fails is
+    # reported on stderr and skipped; the rest go on. The code YARD could not
+    # process in a gem is reported on stderr under the gem's name, without
+    # YARD's stack traces; the gem still counts as documented. Each gem's
+    # report comes in one piece.
     #
     # @return [Boolean] whether every gem is documented
     # @raise [Error] when the bundle cannot be resolved, e.g. a gem in it is not
@@ -92,7 +94,8 @@ module YardMd
       resolved = specs
       FileUtils.mkdir_p(@output)
       sweep
-      resolved.map { |spec| build(spec) }.all?
+      queue = Queue.new(resolved).close
+      Array.new(Etc.nprocessors) { Thread.new { work(queue) } }.flat_map(&:value).all?
     end
 
     # Answers from the documentation {#document} wrote for the bundle's gems, at
@@ -236,6 +239,15 @@ module YardMd
       namespace.empty? ? name : "#{namespace}::#{name}"
     end
 
+    def work(queue)
+      Thread.current.report_on_exception = false
+      results = []
+      while (spec = queue.pop)
+        results << build(spec)
+      end
+      results
+    end
+
     def build(spec)
       target = directory(spec)
       name = File.basename(target)
@@ -255,15 +267,23 @@ module YardMd
       # YARD's registry, tag library and logger are process-wide, and a gem's
       # .yardopts changes them; a process per gem keeps one gem out of the next.
       log = StringIO.new
-      pid = fork do
-        GemDocs.new(spec).write(staging, log)
-        warn "yard-md: #{name}:", *log.string.lines unless log.string.empty?
-        exit!(true)
-      rescue => error
-        warn "yard-md: #{name}: #{error.class}: #{error.message}", *log.string.lines
-        exit!(false)
+      # Not a pipe: every child forked meanwhile inherits its write end, so its
+      # EOF would wait for them all.
+      Tempfile.create("yard-md-report") do |report|
+        report.sync = true
+        pid = fork do
+          $stderr = report
+          GemDocs.new(spec).write(staging, log)
+          warn "yard-md: #{name}:", *log.string.lines unless log.string.empty?
+          exit!(true)
+        rescue => error
+          warn "yard-md: #{name}: #{error.class}: #{error.message}", *log.string.lines
+          exit!(false)
+        end
+        success = Process.wait2(pid).last.success?
+        $stderr.write(File.read(report.path))
+        success
       end
-      Process.wait2(pid).last.success?
     end
 
     def publish(staging, target)

@@ -29,5 +29,5 @@ Gem::Specification.new do |spec|
   spec.bindir = "exe"
   spec.executables = ["yard-md", "mdri"]
 
-  spec.add_dependency "yard", "~> 0.9"
+  spec.add_dependency "yard", "~> 0.9", ">= 0.9.46"
 end
